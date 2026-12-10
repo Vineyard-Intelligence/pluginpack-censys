@@ -568,9 +568,37 @@ const bodyOf = (call) => (typeof call?.[2]?.body === "string" ? JSON.parse(call[
   check("retain throw: logged without the host's message", h.logs.some((l) => /Raw host result not kept/.test(l)) && !h.logs.some((l) => /blew up/.test(l)));
 }
 {
-  // The bundle is the source rebuilt: the version the update check compares moved, and only it.
-  check("pack version is 0.9.0", pack.version === "0.9.0");
-  check("member versions unchanged", hostPlugin.manifest.version === "0.4.0" && searchPlugin.manifest.version === "0.4.0");
+  // Host lookup summary exposes active ports, scan date(s), and HTTP titles up front so an agent
+  // comparing Censys against another scanner spots port/freshness mismatches without digging into
+  // raw JSON first.
+  const timedBody = {
+    result: {
+      resource: {
+        ip: "198.51.100.99",
+        services: [
+          { port: 80, protocol: "HTTP", scan_time: "2026-12-10T03:42:00Z", endpoints: [{ http: { html_title: "Portal Alpha" } }] },
+          { port: 4000, protocol: "HTTP", scan_time: "2026-12-09T21:10:00Z", endpoints: [{ http: { html_title: "Chart View" } }] },
+          { port: 3389, protocol: "RDP", scan_time: "2026-12-10T03:40:00Z" },
+        ],
+      },
+    },
+  };
+  const t = ctxFor({
+    nodes: { ip1: { id: "ip1", type: "infrastructure.ip_address", data: { ip_address: "198.51.100.99" } } },
+    selection: ["ip1"],
+    respond: () => ({ status: 200, body: timedBody }),
+  });
+  const res = await hostPlugin.run(t.ctx);
+  check("host summary lists service count and open ports", res.counts.services === 3 && /3 service\(s\)/.test(res.summary) && /80\/HTTP, 4000\/HTTP, 3389\/RDP/.test(res.summary));
+  check("host summary lists scan date range", /scan 2026-12-09\.\.2026-12-10/.test(res.summary));
+  check("host summary lists distinct HTTP titles", /titles: "Portal Alpha", "Chart View"/.test(res.summary));
+  check("censys_last_scan stored on IP update", t.graph.updates[0]?.data.censys_last_scan === "2026-12-10");
+  check("search query description documents exact-match and OR batching", /Prefer field="v" over field:"v"/.test(searchPlugin.manifest.params.properties.query.description) && /with `or` in one query/.test(searchPlugin.manifest.params.properties.query.description));
+}
+{
+  // The bundle is the source rebuilt: pack and member versions moved with the summary/hint update.
+  check("pack version is 0.9.1", pack.version === "0.9.1");
+  check("member versions are 0.4.1", hostPlugin.manifest.version === "0.4.1" && searchPlugin.manifest.version === "0.4.1");
 }
 for (const n of ok) console.log(`  ok   ${n}`);
 for (const n of fail) console.log(`  FAIL ${n}`);

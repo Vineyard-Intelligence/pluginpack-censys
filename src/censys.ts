@@ -34,8 +34,8 @@ import type {
 const API = 'https://api.platform.censys.io/v3/global';
 // Two versions: an installed project is offered an update by the PACK's version alone, so a change
 // to the pack document bumps only PACK_VERSION; PLUGIN_VERSION moves when a plugin changes.
-const PACK_VERSION = '0.9.0';
-const PLUGIN_VERSION = '0.4.0';
+const PACK_VERSION = '0.9.1';
+const PLUGIN_VERSION = '0.4.1';
 const RESEARCH_NOTE = 'Registered by the VINEYARD operator for academic research. It may be removed in the future.';
 const INFRA = 'run.vineyard.typepacks.infrastructure';
 
@@ -340,6 +340,47 @@ function keyType(ssh: any): string | undefined {
 // =============================================================================================
 // 1. censys_host_lookup — what an IP presents: TLS certificates and SSH host keys
 // =============================================================================================
+/** Compact ISO date (YYYY-MM-DD) from a Censys timestamp, or null. */
+const scanDay = (v: unknown): string | null => {
+    if (typeof v !== 'string') return null;
+    const m = v.match(/^(\d{4}-\d{2}-\d{2})/);
+    return m ? m[1] : null;
+};
+
+/** Summarize one host's active services, scan date(s), and distinct HTTP titles for the run summary. */
+function hostSnapshotLine(ip: string, services: any[]): { line: string; latestDay: string | null } {
+    const listed = services
+        .filter((s) => typeof s?.port === 'number')
+        .map((s) => `${s.port}/${s.protocol || s.transport_protocol || '?'}`);
+    const days = services.map((s) => scanDay(s?.scan_time)).filter((d): d is string => d !== null).sort();
+    const oldest = days[0] ?? null;
+    const latest = days.length ? days[days.length - 1] : null;
+    const titles: string[] = [];
+    const seenTitles = new Set<string>();
+    for (const s of services) {
+        const eps = Array.isArray(s?.endpoints) ? s.endpoints : [];
+        for (const ep of eps) {
+            const raw = ep?.http?.html_title;
+            if (typeof raw !== 'string') continue;
+            const clean = raw.replace(/\s+/g, ' ').trim();
+            if (!clean || seenTitles.has(clean)) continue;
+            seenTitles.add(clean);
+            titles.push(clean.length > 40 ? `${clean.slice(0, 39)}…` : clean);
+            if (titles.length >= 3) break;
+        }
+        if (titles.length >= 3) break;
+    }
+    const maxPorts = 16;
+    const shownPorts =
+        listed.length > maxPorts ? `${listed.slice(0, maxPorts).join(', ')}, +${listed.length - maxPorts} more` : listed.join(', ');
+    const parts = [
+        shownPorts || '0 services',
+        latest ? (oldest && oldest !== latest ? `scan ${oldest}..${latest}` : `scan ${latest}`) : '',
+        titles.length ? `titles: ${titles.map((t) => JSON.stringify(t)).join(', ')}` : '',
+    ].filter(Boolean);
+    return { line: `${ip} [${parts.join('; ')}]`, latestDay: latest };
+}
+
 export const censysHostLookup = definePlugin({
     manifest: {
         identifier: 'run.vineyard.plugins.censys_host_lookup',
@@ -347,7 +388,7 @@ export const censysHostLookup = definePlugin({
         name: 'Censys Host Lookup',
         version: PLUGIN_VERSION,
         description:
-            "Looks up each selected IP Address on Censys and adds what its services present: TLS certificates (with subject CN, issuer, serial, validity and san_count) linked by 'presents certificate', the domain names each certificate lists as Domains linked from it by 'names domain' (only when it lists 25 or fewer), and SSH host keys (identified by the SHA-256 of the key) linked by 'presents host key'. Also lists the IP's open ports and protocols as censys_services. Use it to learn which certificate or SSH key a server exposes, for example before searching for other hosts that share it. Costs 1 Censys credit per IP; works on a free Censys account. Desktop only.",
+            "Looks up each selected IP Address on Censys and adds what its services present: TLS certificates (with subject CN, issuer, serial, validity and san_count) linked by 'presents certificate', the domain names each certificate lists as Domains linked from it by 'names domain' (only when it lists 25 or fewer), and SSH host keys (identified by the SHA-256 of the key) linked by 'presents host key'. Also lists the IP's open ports, protocols, scan date and HTTP titles in the summary and as censys_services. Use it to verify currently active services and learn which certificate or SSH key a server exposes before pivoting. Costs 1 Censys credit per IP; works on a free Censys account. Desktop only.",
         icon: 'server',
         platforms: PLATFORMS,
         io: {
@@ -363,9 +404,10 @@ export const censysHostLookup = definePlugin({
     },
     async run(ctx): Promise<RunResult> {
         const nodes = await selected(ctx, ['infrastructure.ip_address']);
-        const counts = { checked: 0, certificates: 0, cert_names: 0, host_keys: 0, misses: 0 };
+        const counts = { checked: 0, services: 0, certificates: 0, cert_names: 0, host_keys: 0, misses: 0 };
         if (!nodes.length) return { summary: 'Select one or more IP Address nodes first', counts };
         const namedCerts = new Set<string>();
+        const snapshots: string[] = [];
         for (let i = 0; i < nodes.length; i++) {
             if (ctx.signal?.aborted) throw abortErr();
             const n = nodes[i];
@@ -392,7 +434,14 @@ export const censysHostLookup = definePlugin({
             const listed = services
                 .filter((s) => typeof s?.port === 'number')
                 .map((s) => `${s.port}/${s.protocol || s.transport_protocol || '?'}`);
-            if (listed.length) await ctx.graph!.updateNode!(n.id, { censys_services: listed.join(', ') });
+            counts.services += listed.length;
+            const snap = hostSnapshotLine(ip, services);
+            snapshots.push(snap.line);
+            const patch = compact({
+                censys_services: listed.length ? listed.join(', ') : undefined,
+                censys_last_scan: snap.latestDay ?? undefined,
+            });
+            if (Object.keys(patch).length) await ctx.graph!.updateNode!(n.id, patch);
 
             const seenCerts = new Set<string>();
             const seenKeys = new Set<string>();
@@ -418,11 +467,18 @@ export const censysHostLookup = definePlugin({
             }
         }
         ctx.progress?.set?.({ percent: 100 });
-        const summary = `${counts.checked} of ${nodes.length} IP(s) found on Censys: ${
+        const maxSnaps = 5;
+        const detail =
+            snapshots.length > 0
+                ? ` — ${snapshots.slice(0, maxSnaps).join('; ')}${
+                      snapshots.length > maxSnaps ? `; +${snapshots.length - maxSnaps} more IP(s)` : ''
+                  }`
+                : '';
+        const summary = `${counts.checked} of ${nodes.length} IP(s) found on Censys: ${counts.services} service(s), ${
             counts.certificates
         } certificate(s)${counts.cert_names ? ` naming ${counts.cert_names} domain(s)` : ''}, ${counts.host_keys} SSH host key(s)${
             counts.misses ? `, ${counts.misses} skipped` : ''
-        }`;
+        }${detail}`;
         return { summary, counts };
     },
 });
@@ -462,7 +518,7 @@ export const censysSearch = definePlugin({
                     // Each field below resolves in the Platform's search OpenAPI schema.
                     description: [
                         'A Censys Query Language (CenQL) query, searched across hosts, certificates and web properties at once. Platform syntax, not Legacy Search: every full field path starts with host., cert. or web., and the prefix decides what matches (host.* finds hosts, cert.* certificates, web.* web properties); only the aliases below and the names inside a nested group are written without it. There is no unprefixed ip or services.* field: Legacy ip is host.ip, and Legacy services.tls.certificates.leaf_data.* is host.services.cert.* (host.services.tls.* still exists, for handshake data such as ja3s and ja4s). There is no …parsed.names and no …parsed.fingerprint_sha256.',
-                        'Operators: field="v" exact and case-sensitive; field: "v" case-insensitive token match; field=~`regex`; > < >= <= for ranges, with numbers and dates in quotes; field: * any non-zero value (an empty string does not match). On cert.names and *.common_name, ":" also matches subdomains: cert.names: "example.com" finds certificates for example.com and any sub.example.com, and host.services.cert.names: "example.com" finds the hosts serving such a certificate. Part of a label, such as "example", does not match with ":"; use =~ for that. Combine with and / or / not and parentheses. host.services: (port="22" and protocol="SSH") requires both on the same service. Quote values with "…", \'…\' or `…` — always for hashes, IPs and CIDR blocks (an unquoted value must match [a-zA-Z][a-zA-Z0-9._-]*).',
+                        'Operators: field="v" exact and case-sensitive; field: "v" case-insensitive token match; field=~`regex`; > < >= <= for ranges, with numbers and dates in quotes; field: * any non-zero value (an empty string does not match). Prefer field="v" over field:"v" for short titles or tokens to avoid broad token-match noise, and batch multiple rare hashes, certificates, or IPs with `or` in one query when you only need candidate hits (5 credits/page). On cert.names and *.common_name, ":" also matches subdomains: cert.names: "example.com" finds certificates for example.com and any sub.example.com, and host.services.cert.names: "example.com" finds the hosts serving such a certificate. Part of a label, such as "example", does not match with ":"; use =~ for that. Combine with and / or / not and parentheses. host.services: (port="22" and protocol="SSH") requires both on the same service. Quote values with "…", \'…\' or `…` — always for hashes, IPs and CIDR blocks (an unquoted value must match [a-zA-Z][a-zA-Z0-9._-]*).',
                         'Common fields: host.ip (a CIDR block too: host.ip: "203.0.113.0/24"), host.services.port, host.services.protocol, host.autonomous_system.asn, host.dns.names, host.services.cert.fingerprint_sha256, host.services.cert.names (subject CN and SANs), host.services.cert.parsed.subject.common_name, host.services.cert.parsed.subject.organization, host.services.cert.parsed.issuer.organization, host.services.ssh.server_host_key.fingerprint_sha256, host.services.jarm.fingerprint, host.services.endpoints.http.html_title, host.services.endpoints.http.favicons.hash_sha256, web.hostname, cert.names, cert.fingerprint_sha256. Aliases search several fields at once, but not inside a nested group: sha256 (certificate fingerprints and HTTP body, favicon and banner hashes, not SSH host keys), org (WHOIS, AS and certificate subject or issuer organization).',
                         'Full reference: https://docs.censys.com/docs/censys-query-language. The query is the only input: selected nodes are not used. To find the hosts that share a certificate or SSH key, search its fingerprint (host.services.cert.fingerprint_sha256 or host.services.ssh.server_host_key.fingerprint_sha256).',
                     ].join('\n'),
