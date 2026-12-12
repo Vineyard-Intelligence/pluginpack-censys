@@ -606,12 +606,12 @@ const bodyOf = (call) => (typeof call?.[2]?.body === "string" ? JSON.parse(call[
   check("censys_port_seen stored per port on IP update", t.graph.updates[0]?.data.censys_port_seen === "80: 2026-12-10; 3389: 2026-12-10; 4000: 2026-12-09");
   check("censys_http_title stored per port on IP update", t.graph.updates[0]?.data.censys_http_title === "80: Portal Alpha; 4000: Chart View");
   check("censys_http_body_sha256 stored lowercase per port on IP update", t.graph.updates[0]?.data.censys_http_body_sha256 === `80: ${"a".repeat(64)}; 4000: ${"b".repeat(64)}`);
-  check("search query description documents exact-match and OR batching", /Prefer field="v" over field:"v"/.test(searchPlugin.manifest.params.properties.query.description) && /with `or` in one query/.test(searchPlugin.manifest.params.properties.query.description));
+  check("search query description documents exact-match, OR batching, and HTTP body fields", /Prefer field="v" over field:"v"/.test(searchPlugin.manifest.params.properties.query.description) && /with `or` in one query/.test(searchPlugin.manifest.params.properties.query.description) && /host\.services\.endpoints\.http\.body/.test(searchPlugin.manifest.params.properties.query.description));
 }
 {
   // The bundle is the source rebuilt: pack and member versions moved with the summary/hint update.
-  check("pack version is 0.9.2", pack.version === "0.9.2");
-  check("member versions are 0.4.2", hostPlugin.manifest.version === "0.4.2" && searchPlugin.manifest.version === "0.4.2");
+  check("pack version is 0.9.3", pack.version === "0.9.3");
+  check("member versions are 0.4.3", hostPlugin.manifest.version === "0.4.3" && searchPlugin.manifest.version === "0.4.3");
 }
 for (const n of ok) console.log(`  ok   ${n}`);
 for (const n of fail) console.log(`  FAIL ${n}`);
