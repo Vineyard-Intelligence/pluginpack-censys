@@ -576,8 +576,18 @@ const bodyOf = (call) => (typeof call?.[2]?.body === "string" ? JSON.parse(call[
       resource: {
         ip: "198.51.100.99",
         services: [
-          { port: 80, protocol: "HTTP", scan_time: "2026-12-10T03:42:00Z", endpoints: [{ http: { html_title: "Portal Alpha" } }] },
-          { port: 4000, protocol: "HTTP", scan_time: "2026-12-09T21:10:00Z", endpoints: [{ http: { html_title: "Chart View" } }] },
+          {
+            port: 80,
+            protocol: "HTTP",
+            scan_time: "2026-12-10T03:42:00Z",
+            endpoints: [{ http: { html_title: "Portal Alpha", body_hash_sha256: "a".repeat(64) } }],
+          },
+          {
+            port: 4000,
+            protocol: "HTTP",
+            scan_time: "2026-12-09T21:10:00Z",
+            endpoints: [{ http: { html_title: "Chart View", body_hash_sha256: "B".repeat(64) } }],
+          },
           { port: 3389, protocol: "RDP", scan_time: "2026-12-10T03:40:00Z" },
         ],
       },
@@ -593,12 +603,15 @@ const bodyOf = (call) => (typeof call?.[2]?.body === "string" ? JSON.parse(call[
   check("host summary lists scan date range", /scan 2026-12-09\.\.2026-12-10/.test(res.summary));
   check("host summary lists distinct HTTP titles", /titles: "Portal Alpha", "Chart View"/.test(res.summary));
   check("censys_last_scan stored on IP update", t.graph.updates[0]?.data.censys_last_scan === "2026-12-10");
+  check("censys_port_seen stored per port on IP update", t.graph.updates[0]?.data.censys_port_seen === "80: 2026-12-10; 3389: 2026-12-10; 4000: 2026-12-09");
+  check("censys_http_title stored per port on IP update", t.graph.updates[0]?.data.censys_http_title === "80: Portal Alpha; 4000: Chart View");
+  check("censys_http_body_sha256 stored lowercase per port on IP update", t.graph.updates[0]?.data.censys_http_body_sha256 === `80: ${"a".repeat(64)}; 4000: ${"b".repeat(64)}`);
   check("search query description documents exact-match and OR batching", /Prefer field="v" over field:"v"/.test(searchPlugin.manifest.params.properties.query.description) && /with `or` in one query/.test(searchPlugin.manifest.params.properties.query.description));
 }
 {
   // The bundle is the source rebuilt: pack and member versions moved with the summary/hint update.
-  check("pack version is 0.9.1", pack.version === "0.9.1");
-  check("member versions are 0.4.1", hostPlugin.manifest.version === "0.4.1" && searchPlugin.manifest.version === "0.4.1");
+  check("pack version is 0.9.2", pack.version === "0.9.2");
+  check("member versions are 0.4.2", hostPlugin.manifest.version === "0.4.2" && searchPlugin.manifest.version === "0.4.2");
 }
 for (const n of ok) console.log(`  ok   ${n}`);
 for (const n of fail) console.log(`  FAIL ${n}`);

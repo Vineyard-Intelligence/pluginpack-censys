@@ -34,8 +34,8 @@ import type {
 const API = 'https://api.platform.censys.io/v3/global';
 // Two versions: an installed project is offered an update by the PACK's version alone, so a change
 // to the pack document bumps only PACK_VERSION; PLUGIN_VERSION moves when a plugin changes.
-const PACK_VERSION = '0.9.1';
-const PLUGIN_VERSION = '0.4.1';
+const PACK_VERSION = '0.9.2';
+const PLUGIN_VERSION = '0.4.2';
 const RESEARCH_NOTE = 'Registered by the VINEYARD operator for academic research. It may be removed in the future.';
 const INFRA = 'run.vineyard.typepacks.infrastructure';
 
@@ -347,6 +347,45 @@ const scanDay = (v: unknown): string | null => {
     return m ? m[1] : null;
 };
 
+/** Format per-port values ("80: a; 4000: b") sorted by port, capped for noisy hosts. */
+function byPort(m: Map<number, string>, max = 25): string | undefined {
+    const parts = [...m.entries()].sort((a, b) => a[0] - b[0]).map(([p, v]) => `${p}: ${v}`);
+    if (!parts.length) return undefined;
+    return parts.length <= max ? parts.join('; ') : `${parts.slice(0, max).join('; ')} (+${parts.length - max} more)`;
+}
+
+/** Extract compact per-port scan date, HTTP title, and HTTP body SHA-256 maps from Censys services. */
+function perPortObservations(services: any[]): {
+    portSeen: Map<number, string>;
+    httpTitle: Map<number, string>;
+    httpBodySha256: Map<number, string>;
+} {
+    const portSeen = new Map<number, string>();
+    const httpTitle = new Map<number, string>();
+    const httpBodySha256 = new Map<number, string>();
+    for (const s of services) {
+        if (typeof s?.port !== 'number') continue;
+        const day = scanDay(s?.scan_time);
+        if (day) {
+            const prev = portSeen.get(s.port);
+            if (!prev || day > prev) portSeen.set(s.port, day);
+        }
+        const eps = Array.isArray(s?.endpoints) ? s.endpoints : [];
+        for (const ep of eps) {
+            const titleRaw = ep?.http?.html_title;
+            if (typeof titleRaw === 'string' && !httpTitle.has(s.port)) {
+                const clean = titleRaw.replace(/\s+/g, ' ').trim().slice(0, 200);
+                if (clean) httpTitle.set(s.port, clean);
+            }
+            const bodyHash = hex64(ep?.http?.body_hash_sha256);
+            if (bodyHash && !httpBodySha256.has(s.port)) {
+                httpBodySha256.set(s.port, bodyHash);
+            }
+        }
+    }
+    return { portSeen, httpTitle, httpBodySha256 };
+}
+
 /** Summarize one host's active services, scan date(s), and distinct HTTP titles for the run summary. */
 function hostSnapshotLine(ip: string, services: any[]): { line: string; latestDay: string | null } {
     const listed = services
@@ -388,7 +427,7 @@ export const censysHostLookup = definePlugin({
         name: 'Censys Host Lookup',
         version: PLUGIN_VERSION,
         description:
-            "Looks up each selected IP Address on Censys and adds what its services present: TLS certificates (with subject CN, issuer, serial, validity and san_count) linked by 'presents certificate', the domain names each certificate lists as Domains linked from it by 'names domain' (only when it lists 25 or fewer), and SSH host keys (identified by the SHA-256 of the key) linked by 'presents host key'. Also lists the IP's open ports, protocols, scan date and HTTP titles in the summary and as censys_services. Use it to verify currently active services and learn which certificate or SSH key a server exposes before pivoting. Costs 1 Censys credit per IP; works on a free Censys account. Desktop only.",
+            "Looks up each selected IP Address on Censys and adds what its services present: TLS certificates (with subject CN, issuer, serial, validity and san_count) linked by 'presents certificate', the domain names each certificate lists as Domains linked from it by 'names domain' (only when it lists 25 or fewer), and SSH host keys (identified by the SHA-256 of the key) linked by 'presents host key'. Also records open ports, scan dates, HTTP titles and HTTP body SHA-256 hashes in the summary and as censys_services, censys_port_seen, censys_http_title and censys_http_body_sha256. Costs 1 Censys credit per IP; works on a free Censys account. Desktop only.",
         icon: 'server',
         platforms: PLATFORMS,
         io: {
@@ -437,9 +476,13 @@ export const censysHostLookup = definePlugin({
             counts.services += listed.length;
             const snap = hostSnapshotLine(ip, services);
             snapshots.push(snap.line);
+            const perPort = perPortObservations(services);
             const patch = compact({
                 censys_services: listed.length ? listed.join(', ') : undefined,
                 censys_last_scan: snap.latestDay ?? undefined,
+                censys_port_seen: byPort(perPort.portSeen),
+                censys_http_title: byPort(perPort.httpTitle),
+                censys_http_body_sha256: byPort(perPort.httpBodySha256),
             });
             if (Object.keys(patch).length) await ctx.graph!.updateNode!(n.id, patch);
 
