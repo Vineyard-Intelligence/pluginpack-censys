@@ -1,12 +1,13 @@
-// Functional test harness for pluginpack-censys/dist/pack.mjs (2 plugins).
+// Functional test harness for pluginpack-censys/dist/pack.mjs (3 plugins).
 // Run: node test-plugin.mjs
 //
 // Responses follow the shapes in the Censys Platform API reference (v3 global data): host lookup
-// `result.resource.services[]`, search `result.{total_hits, hits[].host_v1.resource}`. A live run on
+// `result.resource.services[]`, search `result.{total_hits, hits[].host_v1.resource}`, aggregate
+// `result.{total_count|total, buckets[{key, count}], other_count|total_omitted}`. A live run on
 // a free account (2026-10-01) matched them for host lookup; search answered 403 there, as tested.
 import pack from "./dist/pack.mjs";
 
-const [hostPlugin, searchPlugin] = pack.plugins;
+const [hostPlugin, searchPlugin, aggregatePlugin] = pack.plugins;
 const ok = [];
 const fail = [];
 const check = (name, cond) => (cond ? ok : fail).push(name);
@@ -606,12 +607,99 @@ const bodyOf = (call) => (typeof call?.[2]?.body === "string" ? JSON.parse(call[
   check("censys_port_seen stored per port on IP update", t.graph.updates[0]?.data.censys_port_seen === "80: 2026-12-10; 3389: 2026-12-10; 4000: 2026-12-09");
   check("censys_http_title stored per port on IP update", t.graph.updates[0]?.data.censys_http_title === "80: Portal Alpha; 4000: Chart View");
   check("censys_http_body_sha256 stored lowercase per port on IP update", t.graph.updates[0]?.data.censys_http_body_sha256 === `80: ${"a".repeat(64)}; 4000: ${"b".repeat(64)}`);
-  check("search query description documents exact-match, OR batching, and HTTP body fields", /Prefer field="v" over field:"v"/.test(searchPlugin.manifest.params.properties.query.description) && /with `or` in one query/.test(searchPlugin.manifest.params.properties.query.description) && /host\.services\.endpoints\.http\.body/.test(searchPlugin.manifest.params.properties.query.description));
+  check("search query description documents exact-match, OR batching, and HTTP body fields", /Prefer field="v" over field:"v"/.test(searchPlugin.manifest.params.properties.query.description) && /with `or` in one query/.test(searchPlugin.manifest.params.properties.query.description) && /host\.services\.endpoints\.http\.body/.test(searchPlugin.manifest.params.properties.query.description) && /censys_aggregate/.test(searchPlugin.manifest.params.properties.query.description));
 }
 {
-  // The bundle is the source rebuilt: pack and member versions moved with the summary/hint update.
-  check("pack version is 0.9.3", pack.version === "0.9.3");
-  check("member versions are 0.4.3", hostPlugin.manifest.version === "0.4.3" && searchPlugin.manifest.version === "0.4.3");
+  // Capped OR queries surface an explicit split/aggregate hint; single-term capped queries do not.
+  const cappedBody = {
+    result: {
+      total_hits: 177634,
+      hits: [{ host_v1: { resource: { ip: "198.51.100.1" } } }],
+    },
+  };
+  const orRun = ctxFor({
+    nodes: {},
+    selection: [],
+    respond: () => ({ status: 200, body: cappedBody }),
+    params: {
+      query: 'host.services.endpoints.http.body_hash_sha256="aaa" or host.services.endpoints.http.body_hash_sha256="bbb"',
+      limit: 50,
+    },
+  });
+  const orRes = await searchPlugin.run(orRun.ctx);
+  check("capped OR search keeps capped total and adds split/aggregate hint", /capped: query 1 of 177634/.test(orRes.summary) && /OR query truncated/.test(orRes.summary) && /censys_aggregate/.test(orRes.summary));
+
+  const singleRun = ctxFor({
+    nodes: {},
+    selection: [],
+    respond: () => ({ status: 200, body: cappedBody }),
+    params: { query: 'host.services.port=80', limit: 50 },
+  });
+  const singleRes = await searchPlugin.run(singleRun.ctx);
+  check("capped non-OR search does not emit OR truncation hint", /capped: query 1 of 177634/.test(singleRes.summary) && !/OR query truncated/.test(singleRes.summary));
+}
+{
+  // censys_aggregate calls POST /v3/global/search/aggregate and summarizes buckets without staging nodes.
+  check("pack exposes 3 plugins including censys_aggregate", pack.plugins.length === 3 && aggregatePlugin?.manifest?.identifier === "run.vineyard.plugins.censys_aggregate");
+  check("censys_aggregate declares read-only io and no graph scope", aggregatePlugin.manifest.io.consumes.length === 0 && aggregatePlugin.manifest.io.produces.length === 0 && !aggregatePlugin.manifest.scopes.graph);
+
+  const empty = ctxFor({ nodes: {}, selection: [], respond: () => ({ status: 200, body: {} }), params: { query: "host.services.port=80" } });
+  const emptyRes = await aggregatePlugin.run(empty.ctx);
+  check("aggregate missing field makes no network call", empty.net.calls.length === 0 && /group-by field/.test(emptyRes.summary));
+
+  const aggBody = {
+    result: {
+      total_count: 177639,
+      other_count: 12,
+      potential_deviation: 4,
+      buckets: [
+        { key: "c55f527e", count: 177622 },
+        { key: "fdbdfe94", count: 3 },
+        { key: "f29b571e", count: 2 },
+      ],
+    },
+  };
+  const t = ctxFor({
+    nodes: {},
+    selection: [],
+    respond: () => ({ status: 200, body: aggBody }),
+    params: {
+      query: 'host.services.endpoints.http.body_hash_sha256="c55f527e" or host.services.endpoints.http.body_hash_sha256="f29b571e"',
+      field: "host.services.endpoints.http.body_hash_sha256",
+      number_of_buckets: 200,
+      filter_by_query: true,
+      count_by_level: "host",
+    },
+  });
+  const res = await aggregatePlugin.run(t.ctx);
+  const sent = JSON.parse(t.net.calls[0].init.body);
+  check("aggregate hits /v3/global/search/aggregate via POST", t.net.calls[0].url === "https://api.platform.censys.io/v3/global/search/aggregate" && t.net.calls[0].init.method === "POST");
+  check("aggregate clamps number_of_buckets to 100 and forwards optional flags", sent.number_of_buckets === 100 && sent.filter_by_query === true && sent.count_by_level === "host");
+  check("aggregate stages no graph nodes or edges", t.graph.createdNodes.length === 0 && t.graph.createdEdges.length === 0);
+  check("aggregate counts and summary report total, buckets, other, deviation", res.counts.aggregations === 1 && res.counts.total === 177639 && res.counts.buckets === 3 && res.counts.other === 12 && /total 177639/.test(res.summary) && /"f29b571e"=2/.test(res.summary) && /\+12 in other buckets/.test(res.summary) && /±4 est\. dev/.test(res.summary));
+
+  const forbidden = ctxFor({
+    nodes: {},
+    selection: [],
+    respond: () => ({ status: 403, body: { detail: "requires an organization ID" } }),
+    params: { query: "host.services.port=80", field: "host.location.country" },
+  });
+  const err403 = await aggregatePlugin.run(forbidden.ctx).catch((e) => e);
+  check("aggregate 403 explains paid account requirement", err403 instanceof Error && /paid account/.test(err403.message));
+
+  const invalid = ctxFor({
+    nodes: {},
+    selection: [],
+    respond: () => ({ status: 422, body: { detail: "unknown field" } }),
+    params: { query: "host.services.port=80", field: "services.port" },
+  });
+  const err422 = await aggregatePlugin.run(invalid.ctx).catch((e) => e);
+  check("aggregate 422 surfaces Platform v3 field path hint", err422 instanceof Error && /host\., cert\. or web\./.test(err422.message));
+}
+{
+  // The bundle is the source rebuilt: pack and member versions moved with censys_aggregate + OR-truncation hint.
+  check("pack version is 0.10.0", pack.version === "0.10.0");
+  check("member versions are 0.5.0", hostPlugin.manifest.version === "0.5.0" && searchPlugin.manifest.version === "0.5.0" && aggregatePlugin.manifest.version === "0.5.0");
 }
 for (const n of ok) console.log(`  ok   ${n}`);
 for (const n of fail) console.log(`  FAIL ${n}`);

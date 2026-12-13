@@ -34,8 +34,8 @@ import type {
 const API = 'https://api.platform.censys.io/v3/global';
 // Two versions: an installed project is offered an update by the PACK's version alone, so a change
 // to the pack document bumps only PACK_VERSION; PLUGIN_VERSION moves when a plugin changes.
-const PACK_VERSION = '0.9.3';
-const PLUGIN_VERSION = '0.4.3';
+const PACK_VERSION = '0.10.0';
+const PLUGIN_VERSION = '0.5.0';
 const RESEARCH_NOTE = 'Registered by the VINEYARD operator for academic research. It may be removed in the future.';
 const INFRA = 'run.vineyard.typepacks.infrastructure';
 
@@ -48,7 +48,7 @@ const NET_SCOPE: NetworkScope[] = [
     {
         endpoint: API,
         methods: ['GET', 'POST'],
-        purpose: 'Look up hosts and run searches on Censys.',
+        purpose: 'Look up hosts, run searches, and aggregate counts on Censys.',
     },
 ];
 const CONFIG: ConfigValue[] = [
@@ -561,7 +561,7 @@ export const censysSearch = definePlugin({
                     // Each field below resolves in the Platform's search OpenAPI schema.
                     description: [
                         'A Censys Query Language (CenQL) query, searched across hosts, certificates and web properties at once. Platform syntax, not Legacy Search: every full field path starts with host., cert. or web., and the prefix decides what matches (host.* finds hosts, cert.* certificates, web.* web properties); only the aliases below and the names inside a nested group are written without it. There is no unprefixed ip or services.* field: Legacy ip is host.ip, and Legacy services.tls.certificates.leaf_data.* is host.services.cert.* (host.services.tls.* still exists, for handshake data such as ja3s and ja4s). There is no …parsed.names and no …parsed.fingerprint_sha256.',
-                        'Operators: field="v" exact and case-sensitive; field: "v" case-insensitive token match; field=~`regex`; > < >= <= for ranges, with numbers and dates in quotes; field: * any non-zero value (an empty string does not match). Prefer field="v" over field:"v" for short titles or tokens to avoid broad token-match noise, and batch multiple rare hashes, certificates, or IPs with `or` in one query when you only need candidate hits (5 credits/page). On cert.names and *.common_name, ":" also matches subdomains: cert.names: "example.com" finds certificates for example.com and any sub.example.com, and host.services.cert.names: "example.com" finds the hosts serving such a certificate. Part of a label, such as "example", does not match with ":"; use =~ for that. Combine with and / or / not and parentheses. host.services: (port="22" and protocol="SSH") requires both on the same service. Quote values with "…", \'…\' or `…` — always for hashes, IPs and CIDR blocks (an unquoted value must match [a-zA-Z][a-zA-Z0-9._-]*).',
+                        'Operators: field="v" exact and case-sensitive; field: "v" case-insensitive token match; field=~`regex`; > < >= <= for ranges, with numbers and dates in quotes; field: * any non-zero value (an empty string does not match). Prefer field="v" over field:"v" for short titles or tokens to avoid broad token-match noise, and batch multiple rare hashes, certificates, or IPs with `or` in one query when you only need candidate hits (5 credits/page) — never mix stock/empty/404 body hashes or broad tokens into an `or` batch, because a high-volume term caps the 50-hit page and drowns out rare matches. Use censys_aggregate first to check per-value counts (~1 credit), and if an `or` search comes back capped, split the rare terms into separate queries. On cert.names and *.common_name, ":" also matches subdomains: cert.names: "example.com" finds certificates for example.com and any sub.example.com, and host.services.cert.names: "example.com" finds the hosts serving such a certificate. Part of a label, such as "example", does not match with ":"; use =~ for that. Combine with and / or / not and parentheses. host.services: (port="22" and protocol="SSH") requires both on the same service. Quote values with "…", \'…\' or `…` — always for hashes, IPs and CIDR blocks (an unquoted value must match [a-zA-Z][a-zA-Z0-9._-]*).',
                         'Common fields: host.ip (a CIDR block too: host.ip: "203.0.113.0/24"), host.services.port, host.services.protocol, host.autonomous_system.asn, host.dns.names, host.services.cert.fingerprint_sha256, host.services.cert.names (subject CN and SANs), host.services.cert.parsed.subject.common_name, host.services.cert.parsed.subject.organization, host.services.cert.parsed.issuer.organization, host.services.ssh.server_host_key.fingerprint_sha256, host.services.jarm.fingerprint, host.services.endpoints.http.html_title, host.services.endpoints.http.body, host.services.endpoints.http.body_hash_sha256, host.services.endpoints.http.favicons.hash_sha256, web.hostname, cert.names, cert.fingerprint_sha256. Aliases search several fields at once, but not inside a nested group: sha256 (certificate fingerprints and HTTP body, favicon and banner hashes, not SSH host keys), org (WHOIS, AS and certificate subject or issuer organization).',
                         'Full reference: https://docs.censys.com/docs/censys-query-language. The query is the only input: selected nodes are not used. To find the hosts that share a certificate or SSH key, search its fingerprint (host.services.cert.fingerprint_sha256 or host.services.ssh.server_host_key.fingerprint_sha256).',
                     ].join('\n'),
@@ -664,7 +664,12 @@ export const censysSearch = definePlugin({
                 if (node) await keepExcerpt(ctx, node.id, 'search', res, `/result/hits/${i}`);
             }
             const total = Number(result?.total_hits ?? 0);
-            if (total > hits.length) capped.push(`query ${hits.length} of ${total}`);
+            if (total > hits.length) {
+                const orHint = /\bor\b/i.test(query)
+                    ? '; OR query truncated — a broad term can drown out rare terms, so split into separate queries or pre-check counts with censys_aggregate'
+                    : '';
+                capped.push(`query ${hits.length} of ${total}${orHint}`);
+            }
         }
 
         ctx.progress?.set?.({ percent: 100 });
@@ -680,14 +685,134 @@ export const censysSearch = definePlugin({
     },
 });
 
+// =============================================================================================
+// 3. censys_aggregate — group-by counts without pulling host records
+// =============================================================================================
+export const censysAggregate = definePlugin({
+    manifest: {
+        identifier: 'run.vineyard.plugins.censys_aggregate',
+        content_type: 'vineyard:plugin',
+        name: 'Censys Aggregate',
+        version: PLUGIN_VERSION,
+        description:
+            'Aggregates (group-by count) global Censys matches for one CenQL query on a target field without adding nodes to the graph. Use this to measure global rarity (population holder count) before attributing a shared pivot, or to pre-check an `or` list of candidate hashes/attributes with filter_by_query=true so high-volume stock values do not truncate rare hits in censys_search. Needs a paid Censys account (Starter or higher) and its organization ID; costs fewer credits than full search pages. Desktop only.',
+        icon: 'bar-chart-3',
+        platforms: PLATFORMS,
+        params: {
+            type: 'object',
+            required: ['query', 'field'],
+            properties: {
+                query: {
+                    type: 'string',
+                    title: 'CenQL query',
+                    description:
+                        'A Censys Query Language (CenQL) filter expression (same Platform v3 syntax as censys_search, e.g. host.services.endpoints.http.body_hash_sha256="…" or host.services.port=2022 and host.services.protocol="FTP").',
+                },
+                field: {
+                    type: 'string',
+                    title: 'Group-by field',
+                    description:
+                        'The Censys field path to bucket and count by (e.g. host.services.endpoints.http.body_hash_sha256, host.autonomous_system.asn, host.services.port, host.services.cert.fingerprint_sha256, host.location.country).',
+                },
+                number_of_buckets: {
+                    type: 'integer',
+                    title: 'Max buckets',
+                    description: 'Maximum value buckets to return (1–100, default 25).',
+                },
+                filter_by_query: {
+                    type: 'boolean',
+                    title: 'Filter buckets by query',
+                    description:
+                        'When true, restrict nested-field buckets strictly to values that matched the query (recommended when pre-checking an `or` list of candidate hashes or ports so unrelated services on matching hosts are not counted).',
+                },
+                count_by_level: {
+                    type: 'string',
+                    title: 'Count by level (optional)',
+                    description:
+                        'Optional nested document level to count per bucket (for example, host or service) when aggregating a nested field.',
+                },
+            },
+        },
+        io: {
+            consumes: [],
+            produces: [],
+        },
+        scopes: { network: NET_SCOPE, config: CONFIG },
+        lifecycle: LIFECYCLE,
+    },
+    async run(ctx): Promise<RunResult> {
+        const query = typeof ctx.params?.query === 'string' ? ctx.params.query.trim() : '';
+        const field = typeof ctx.params?.field === 'string' ? ctx.params.field.trim() : '';
+        const counts = { aggregations: 0, total: 0, buckets: 0, other: 0 };
+        if (!query || !field) return { summary: 'Enter both a CenQL query and a group-by field', counts };
+
+        const rawBuckets = Number(ctx.params?.number_of_buckets);
+        const number_of_buckets = Number.isInteger(rawBuckets) && rawBuckets >= 1 ? Math.min(rawBuckets, 100) : 25;
+        const body: Record<string, unknown> = { query, field, number_of_buckets };
+        if (ctx.params?.filter_by_query === true) body.filter_by_query = true;
+        const level = typeof ctx.params?.count_by_level === 'string' ? ctx.params.count_by_level.trim() : '';
+        if (level) body.count_by_level = level;
+
+        ctx.progress?.set?.({ percent: 0, message: `Aggregating by ${field}` });
+        let reply: CensysReply;
+        try {
+            reply = await censys(ctx, 'POST', '/search/aggregate', body);
+        } catch (e) {
+            if (e instanceof CensysError && e.status === 403) {
+                throw new Error(`Censys aggregate needs a paid account (Starter or higher) — ${e.message}`);
+            }
+            if (e instanceof CensysError && (e.status === 400 || e.status === 422)) {
+                throw new Error(
+                    `Censys rejected the aggregate request — ${e.message}. Check that both query and field use Platform v3 paths starting with host., cert. or web.`,
+                );
+            }
+            throw e;
+        }
+
+        const res = reply.json?.result ?? reply.json ?? {};
+        const rawList: any[] = Array.isArray(res?.buckets) ? res.buckets : [];
+        const buckets = rawList
+            .filter((b) => b && b.key !== undefined && b.key !== null)
+            .map((b) => ({
+                key: String(b.key),
+                count: Number(b.count ?? 0),
+            }));
+        const other = Number(res?.other_count ?? res?.total_omitted ?? 0);
+        const bucketSum = buckets.reduce((acc, b) => acc + (Number.isFinite(b.count) ? b.count : 0), 0);
+        const rawTotal = res?.total_count ?? res?.total;
+        const total = typeof rawTotal === 'number' && Number.isFinite(rawTotal) ? rawTotal : bucketSum + (Number.isFinite(other) ? other : 0);
+        const dev = Number(res?.potential_deviation ?? 0);
+        const moreThanTotal = res?.is_more_than_total_hits === true;
+
+        counts.aggregations = 1;
+        counts.total = total;
+        counts.buckets = buckets.length;
+        counts.other = Number.isFinite(other) ? other : 0;
+
+        ctx.progress?.set?.({ percent: 100 });
+        const meta = [
+            `${buckets.length} bucket(s) on ${field}`,
+            counts.other > 0 ? `+${counts.other} in other buckets` : '',
+            Number.isFinite(dev) && dev > 0 ? `±${dev} est. dev` : '',
+            moreThanTotal ? 'total lower-bound' : '',
+        ].filter(Boolean);
+        const preview = buckets
+            .slice(0, 25)
+            .map((b) => `${JSON.stringify(b.key.length > 80 ? `${b.key.slice(0, 79)}…` : b.key)}=${b.count}`);
+        const omittedInSummary = buckets.length > 25 ? `, +${buckets.length - 25} more bucket(s)` : '';
+        const summary = `total ${total} (${meta.join(', ')})${preview.length ? `: ${preview.join(', ')}${omittedInSummary}` : ''}`;
+        return { summary, counts };
+    },
+});
+
 // The pack's page in the marketplace drawer, in Markdown. Lines in an array rather than one template
 // literal, because the Markdown is full of backticks.
 const PAGE = [
-    "For pivoting on what servers present to the internet, from Censys' own scan data: which TLS certificates and SSH host keys an IP presents, and which other hosts present the same certificate or key.",
+    "For pivoting on what servers present to the internet, from Censys' own scan data: which TLS certificates and SSH host keys an IP presents, which other hosts match a CenQL search, and global group-by counts (aggregations) to check attribute rarity before attributing or batching.",
     '',
     "**Needs:** a Censys Personal Access Token, created at https://accounts.censys.io/settings/personal-access-tokens. Leave the organization ID empty to use a free account; set it to bill an organization's credits.",
     '',
-    '**Cost:** per the Censys documentation as of 2026-09, a free account gets 100 credits a month and one request at a time; a search costs 5 credits per page of results, 8 with regex.',
+    '**Cost:** per the Censys documentation as of 2026-09, a free account gets 100 credits a month and one request at a time; a search costs 5 credits per page of results (8 with regex), and aggregations count matches without pulling full host pages.',
     '',
     "**Who sees it:** Censys sees each IP looked up and each query run, under the analyst's account. The hosts under investigation are never contacted.",
     '',
@@ -712,13 +837,13 @@ const pack: VineyardPluginPack & {
     content_type: 'vineyard:pluginpack',
     name: 'Censys (under test)',
     version: PACK_VERSION,
-    summary: `Censys lookups with your own token: certificates, SSH host keys and services an IP presents; hosts sharing a certificate or key; CenQL searches. Desktop only. ${RESEARCH_NOTE}`,
+    summary: `Censys lookups with your own token: certificates, SSH host keys and services an IP presents; CenQL searches; global group-by aggregations. Desktop only. ${RESEARCH_NOTE}`,
     description: PAGE,
     author: { name: 'VINEYARD', url: 'https://vineyard.run' },
     license: 'Apache-2.0',
     icon: 'scan-line',
     platforms: PLATFORMS,
-    plugins: [censysHostLookup, censysSearch],
+    plugins: [censysHostLookup, censysSearch, censysAggregate],
 };
 
 export const censysPack = definePluginPack(pack);
