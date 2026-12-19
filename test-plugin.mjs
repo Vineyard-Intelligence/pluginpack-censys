@@ -182,7 +182,42 @@ const hostBody = {
     respond: () => ({ status: 401, body: { message: "Access credentials are invalid" } }),
   });
   const err = await hostPlugin.run(t.ctx).catch((e) => e);
-  check("401 ends the run", err instanceof Error && /rejected this Personal Access Token/.test(err.message));
+  check(
+    "401 with bad credentials ends the run and preserves server message",
+    err instanceof Error &&
+      /rejected this Personal Access Token/.test(err.message) &&
+      /Access credentials are invalid/.test(err.message),
+  );
+}
+{
+  const t = ctxFor({
+    nodes: {},
+    selection: [],
+    params: { query: 'host.services.jarm.fingerprint="2ad2ad0002ad2ad22c42d42d000000ad9bf51cc3f5a1e29eecb81d0c7b06eb"' },
+    respond: () => ({
+      status: 401,
+      body: {
+        title: "Unauthorized",
+        detail: "Access to field host.services.jarm.fingerprint requires an Enterprise plan",
+      },
+    }),
+  });
+  const err = await searchPlugin.run(t.ctx).catch((e) => e);
+  check(
+    "401 on restricted field preserves Censys detail and does not falsely blame PAT",
+    err instanceof Error &&
+      /host\.services\.jarm\.fingerprint/.test(err.message) &&
+      !/rejected this Personal Access Token/.test(err.message),
+  );
+}
+{
+  const t = ctxFor({
+    nodes: { a: { id: "a", type: "infrastructure.ip_address", data: { ip_address: "192.0.2.1" } } },
+    selection: ["a"],
+    respond: () => ({ status: 401, body: {} }),
+  });
+  const err = await hostPlugin.run(t.ctx).catch((e) => e);
+  check("401 with empty body falls back to PAT message", err instanceof Error && /rejected this Personal Access Token/.test(err.message));
 }
 {
   const t = ctxFor({
@@ -697,9 +732,9 @@ const bodyOf = (call) => (typeof call?.[2]?.body === "string" ? JSON.parse(call[
   check("aggregate 422 surfaces Platform v3 field path hint", err422 instanceof Error && /host\., cert\. or web\./.test(err422.message));
 }
 {
-  // The bundle is the source rebuilt: pack and member versions moved with censys_aggregate + OR-truncation hint.
-  check("pack version is 0.10.0", pack.version === "0.10.0");
-  check("member versions are 0.5.0", hostPlugin.manifest.version === "0.5.0" && searchPlugin.manifest.version === "0.5.0" && aggregatePlugin.manifest.version === "0.5.0");
+  // The bundle is the source rebuilt: pack and member versions moved with HTTP 401 message preservation.
+  check("pack version is 0.10.1", pack.version === "0.10.1");
+  check("member versions are 0.5.1", hostPlugin.manifest.version === "0.5.1" && searchPlugin.manifest.version === "0.5.1" && aggregatePlugin.manifest.version === "0.5.1");
 }
 for (const n of ok) console.log(`  ok   ${n}`);
 for (const n of fail) console.log(`  FAIL ${n}`);

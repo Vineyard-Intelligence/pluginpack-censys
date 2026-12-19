@@ -34,8 +34,8 @@ import type {
 const API = 'https://api.platform.censys.io/v3/global';
 // Two versions: an installed project is offered an update by the PACK's version alone, so a change
 // to the pack document bumps only PACK_VERSION; PLUGIN_VERSION moves when a plugin changes.
-const PACK_VERSION = '0.10.0';
-const PLUGIN_VERSION = '0.5.0';
+const PACK_VERSION = '0.10.1';
+const PLUGIN_VERSION = '0.5.1';
 const RESEARCH_NOTE = 'Registered by the VINEYARD operator for academic research. It may be removed in the future.';
 const INFRA = 'run.vineyard.typepacks.infrastructure';
 
@@ -156,7 +156,25 @@ async function censys(ctx: HostContext, method: 'GET' | 'POST', path: string, bo
         } catch {
             /* non-JSON error body — the status line has to do */
         }
-        if (res.status === 401) throw new Error('Censys rejected this Personal Access Token');
+        if (res.status === 401) {
+            // Censys Platform v3 returns HTTP 401 both for invalid tokens and for plan-restricted
+            // CenQL fields (e.g. host.services.jarm.fingerprint on Research Access). Preserve `msg`
+            // so the analyst and agent can distinguish a bad PAT from a restricted field.
+            const looksLikeBadToken =
+                !msg ||
+                (/(?:credential|token|api[-_\s]?key|unauthenticated|invalid\s+auth)/i.test(msg) &&
+                    !/(?:field|plan|tier|entitle|subscription|search|aggregate)/i.test(msg));
+            if (looksLikeBadToken) {
+                throw new Error(
+                    msg
+                        ? `Censys rejected this Personal Access Token (HTTP 401) — ${msg}`
+                        : 'Censys rejected this Personal Access Token (HTTP 401)',
+                );
+            }
+            throw new Error(
+                `Censys unauthorized (HTTP 401) — ${msg} (your token may still be valid; this field or endpoint may not be included in your Censys plan)`,
+            );
+        }
         throw new CensysError(res.status, msg || 'Censys error');
     }
 }
